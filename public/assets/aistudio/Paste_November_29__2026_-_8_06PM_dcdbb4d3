@@ -1,0 +1,761 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <Adafruit_INA219.h>
+#include <ArduinoJson.h>
+
+// ==================== 1. KONFIGURASI WI-FI ====================
+const char* ssid     = "ppp";      // Ganti dengan nama Wi-Fi / Hotspot HP
+const char* password = "11111111";  // Ganti dengan password Wi-Fi
+
+// ==================== 2. PEMETAAN PIN HARDWARE ====================
+const int PIN_SERVO_AZ  = 13; // Servo Azimuth (Horizontal)
+const int PIN_SERVO_ROT = 12; // Servo Rotation / Elevasi (Vertikal)
+
+const int PIN_LDR_TL = 32; // Sensor Cahaya 1: Atas-Kiri (ADC1_6)
+const int PIN_LDR_TR = 34; // Sensor Cahaya 4: Atas-Kanan (ADC1_5)
+const int PIN_LDR_BL = 35; // Sensor Cahaya 2: Bawah-Kiri (ADC1_7)
+const int PIN_LDR_BR = 33; // Sensor Cahaya 3: Bawah-Kanan (ADC1_4)
+
+// ==================== 3. OBJEK & VARIABEL SISTEM ====================
+WebServer server(80);
+WebSocketsServer webSocket = WebSocketsServer(81);
+Adafruit_INA219 ina219;
+
+Servo servoAz;
+Servo servoRot;
+
+String currentMode = "auto"; // "auto" atau "manual"
+int currentAz  = 90;
+int targetAz   = 90;
+int currentRot = 90;
+int targetRot  = 90;
+
+float voltage_v  = 0.0;
+float current_ma = 0.0;
+float power_mw   = 0.0;
+int ldrVals[4]   = {0, 0, 0, 0}; // [TL, TR, BL, BR]
+
+// Timer non-blocking
+unsigned long lastServoStep = 0;
+const int servoStepInterval = 20; // ms (semakin besar = gerak servo lebih halus)
+
+unsigned long lastTelemetrySend = 0;
+const int telemetryInterval = 300; // Kirim data ke WebSocket tiap 300ms
+
+// ==================== 4. KODE WEB DASHBOARD (DISIMPAN DI FLASH ESP32) ====================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>ESP32 Dual-Axis Solar Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      --bg: #090d16; --card: #111827; --border: #1f2937; --text: #f3f4f6;
+      --muted: #9ca3af; --amber: #f59e0b; --blue: #3b82f6; --green: #10b981; --red: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 12px; padding-bottom: 40px; }
+    .container { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    h1 { font-size: 16px; margin: 0; color: var(--amber); }
+    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin: 0 0 10px 0; }
+    .badge { font-size: 11px; padding: 4px 10px; border-radius: 99px; font-weight: 600; background: #1f2937; }
+    .badge.connected { background: rgba(16,185,129,0.15); color: var(--green); border: 1px solid rgba(16,185,129,0.4); }
+    .badge.reconnecting { background: rgba(245,158,11,0.15); color: var(--amber); border: 1px solid rgba(245,158,11,0.4); }
+    .badge.disconnected { background: rgba(239,68,68,0.15); color: var(--red); border: 1px solid rgba(239,68,68,0.4); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    input[type="text"], input[type="number"] {
+      background: #090d16; border: 1px solid var(--border); color: var(--text);
+      padding: 8px 10px; border-radius: 8px; font-size: 13px; width: 100%;
+    }
+    button {
+      background: #1f2937; color: var(--text); border: 1px solid #374151;
+      padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    button:active { transform: scale(0.97); }
+    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.success { background: var(--green); border-color: var(--green); color: #052e16; }
+    button.warning { background: var(--amber); border-color: var(--amber); color: #451a03; }
+    button.danger { background: rgba(239,68,68,0.2); border-color: var(--red); color: #fca5a5; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .metric-box { background: #090d16; border: 1px solid var(--border); border-radius: 10px; padding: 10px; text-align: center; }
+    .metric-val { font-size: 18px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .ldr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .ldr-item { background: #090d16; border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+    .bar-bg { height: 6px; background: #1f2937; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+    .bar-fill { height: 100%; background: var(--amber); width: 0%; transition: width 0.2s; }
+    
+    /* Joystick Area */
+    .joy-wrap { display: flex; flex-direction: column; align-items: center; gap: 12px; margin: 10px 0; }
+    #joystickZone {
+      width: 190px; height: 190px; border-radius: 50%; background: radial-gradient(circle, #1e293b 0%, #090d16 75%);
+      border: 2px solid #334155; position: relative; touch-action: none; user-select: none;
+    }
+    #joystickKnob {
+      width: 54px; height: 54px; border-radius: 50%; background: var(--blue);
+      box-shadow: 0 0 18px rgba(59,130,246,0.7); position: absolute;
+      top: 50%; left: 50%; transform: translate(-50%, -50%); pointer-events: none;
+    }
+    .slider-group { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+    input[type="range"] { width: 100%; accent-color: var(--blue); }
+    .chart-box { position: relative; height: 200px; width: 100%; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 6px 4px; text-align: left; }
+    th { color: var(--muted); }
+  </style>
+</head>
+<body>
+<div class="container">
+  <!-- 1. KONEKSI WEBSOCKET -->
+  <div class="card">
+    <div class="header" style="margin-bottom:8px;">
+      <h1>SOLAR TRACKER ESP32</h1>
+      <span id="connBadge" class="badge disconnected">Disconnected</span>
+    </div>
+    <div class="row">
+      <input type="text" id="wsUrl" placeholder="ws://192.168.1.x:81/">
+      <button id="btnConnect" class="primary" onclick="toggleWS()">Connect</button>
+    </div>
+  </div>
+
+  <!-- 2. MONITORING INA219 -->
+  <div class="card">
+    <h2>Sensor Daya (INA219)</h2>
+    <div class="metrics">
+      <div class="metric-box">
+        <div style="font-size:11px;color:var(--muted)">Tegangan</div>
+        <div class="metric-val" style="color:var(--blue)" id="valV">0.00 V</div>
+      </div>
+      <div class="metric-box">
+        <div style="font-size:11px;color:var(--muted)">Arus</div>
+        <div class="metric-val" style="color:var(--green)" id="valI">0.0 mA</div>
+      </div>
+      <div class="metric-box">
+        <div style="font-size:11px;color:var(--muted)">Daya</div>
+        <div class="metric-val" style="color:var(--amber)" id="valP">0.0 mW</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. GRAFIK REALTIME -->
+  <div class="card">
+    <h2>Grafik Real-Time (V, mA, mW)</h2>
+    <div class="chart-box"><canvas id="liveChart"></canvas></div>
+  </div>
+
+  <!-- 4. KONTROL JOYSTICK & SERVO -->
+  <div class="card">
+    <div class="header" style="margin-bottom:10px;">
+      <h2 style="margin:0;">Kontrol Servo (<span id="modeLabel">AUTO</span>)</h2>
+      <div class="row">
+        <button id="btnMode" class="warning" onclick="toggleMode()">Switch ke Manual</button>
+        <button onclick="sendHome()">Home (90°)</button>
+      </div>
+    </div>
+    <div class="joy-wrap">
+      <div id="joystickZone"><div id="joystickKnob"></div></div>
+      <div class="slider-group">
+        <div class="row">
+          <span style="width:75px;font-size:12px;">Azimuth:</span>
+          <input type="range" id="slAz" min="0" max="180" value="90" oninput="onSliderInput()">
+          <input type="number" id="numAz" min="0" max="180" value="90" style="width:65px" onchange="onNumInput()">
+        </div>
+        <div class="row">
+          <span style="width:75px;font-size:12px;">Rotation:</span>
+          <input type="range" id="slRot" min="0" max="180" value="90" oninput="onSliderInput()">
+          <input type="number" id="numRot" min="0" max="180" value="90" style="width:65px" onchange="onNumInput()">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. 4 SENSOR CAHAYA (2x2) -->
+  <div class="card">
+    <h2>Sensor Cahaya 4-Pin (LDR Matrix)</h2>
+    <div class="ldr-grid">
+      <div class="ldr-item">
+        <div class="header"><span style="font-size:11px;color:var(--muted)">Top-Left (34)</span><b id="ldr0">0</b></div>
+        <div class="bar-bg"><div id="bar0" class="bar-fill"></div></div>
+      </div>
+      <div class="ldr-item">
+        <div class="header"><span style="font-size:11px;color:var(--muted)">Top-Right (33)</span><b id="ldr1">0</b></div>
+        <div class="bar-bg"><div id="bar1" class="bar-fill"></div></div>
+      </div>
+      <div class="ldr-item">
+        <div class="header"><span style="font-size:11px;color:var(--muted)">Bot-Left (35)</span><b id="ldr2">0</b></div>
+        <div class="bar-bg"><div id="bar2" class="bar-fill"></div></div>
+      </div>
+      <div class="ldr-item">
+        <div class="header"><span style="font-size:11px;color:var(--muted)">Bot-Right (32)</span><b id="ldr3">0</b></div>
+        <div class="bar-bg"><div id="bar3" class="bar-fill"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. LOGGING SESI & CSV -->
+  <div class="card">
+    <div class="header" style="margin-bottom:8px;">
+      <h2 style="margin:0;">Pencatatan Sesi (<span id="recState">IDLE</span>)</h2>
+      <span style="font-size:11px;color:var(--amber)" id="recCount">0 baris</span>
+    </div>
+    <div class="row" style="flex-wrap:wrap;">
+      <button class="success" onclick="startRec()">Start</button>
+      <button class="warning" onclick="pauseRec()">Pause/Resume</button>
+      <button class="danger" onclick="stopRec()">Stop</button>
+      <button onclick="clearRec()">Clear</button>
+      <button class="primary" onclick="downloadSessionCSV()">Download CSV</button>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>Timestamp</th><th>V</th><th>mA</th><th>mW</th><th>Az/Rot</th></tr></thead>
+        <tbody id="previewBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 7. INDEXEDDB PENYIMPANAN HARIAN & AUTO-CLEANUP 7 HARI -->
+  <div class="card">
+    <div class="header" style="margin-bottom:8px;">
+      <h2 style="margin:0;">Penyimpanan Harian (IndexedDB)</h2>
+      <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
+        <input type="checkbox" id="autoCleanToggle" checked onchange="toggleAutoClean()"> Auto-hapus > 7 hari
+      </label>
+    </div>
+    <div id="retentionInfo" style="font-size:11px;color:var(--green);margin-bottom:8px;">Retensi aktif: data > 7 hari otomatis dibersihkan.</div>
+    <div class="row" style="margin-bottom:8px;">
+      <button class="primary" onclick="exportAllDB()">Ekspor Semua CSV</button>
+      <button class="danger" onclick="deleteTodayDB()">Hapus Data Hari Ini</button>
+    </div>
+    <table>
+      <thead><tr><th>Tanggal</th><th>Sampel</th><th>Ukuran</th><th>Aksi</th></tr></thead>
+      <tbody id="dbTableBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+// --- WEBSOCKET & THROTTLE ---
+let ws = null;
+let manualConnect = false;
+let reconnectTimer = null;
+let lastSendTime = 0;
+let appMode = 'auto';
+let curAz = 90, curRot = 90;
+
+const defaultWs = `ws://${location.hostname || '192.168.4.1'}:81/`;
+const wsInput = document.getElementById('wsUrl');
+wsInput.value = localStorage.getItem('solar_ws_url') || defaultWs;
+
+function setBadge(state) {
+  const b = document.getElementById('connBadge');
+  b.className = 'badge ' + state.toLowerCase();
+  b.innerText = state;
+  document.getElementById('btnConnect').innerText = (state === 'Connected') ? 'Disconnect' : 'Connect';
+}
+
+function toggleWS() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    manualConnect = false;
+    clearTimeout(reconnectTimer);
+    ws.close();
+    setBadge('Disconnected');
+  } else {
+    manualConnect = true;
+    localStorage.setItem('solar_ws_url', wsInput.value.trim());
+    connectWS();
+  }
+}
+
+function connectWS() {
+  const url = wsInput.value.trim();
+  if (!url) return;
+  setBadge('Reconnecting');
+  ws = new WebSocket(url);
+  ws.onopen = () => { setBadge('Connected'); clearTimeout(reconnectTimer); };
+  ws.onclose = () => {
+    setBadge(manualConnect ? 'Reconnecting' : 'Disconnected');
+    if (manualConnect) reconnectTimer = setTimeout(connectWS, 2500);
+  };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      handleTelemetry(d);
+    } catch (err) {}
+  };
+}
+
+function sendControlThrottled(az, rot) {
+  const now = Date.now();
+  if (now - lastSendTime < 100) return; // Throttle max 100ms
+  lastSendTime = now;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ cmd: 'control', mode: 'manual', az: Math.round(az), rot: Math.round(rot) }));
+  }
+}
+
+function toggleMode() {
+  appMode = (appMode === 'auto') ? 'manual' : 'auto';
+  updateModeUI();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ cmd: 'mode', mode: appMode }));
+  }
+}
+
+function updateModeUI() {
+  document.getElementById('modeLabel').innerText = appMode.toUpperCase();
+  document.getElementById('btnMode').innerText = (appMode === 'auto') ? 'Switch ke Manual' : 'Switch ke Auto';
+}
+
+function sendHome() {
+  appMode = 'manual';
+  updateModeUI();
+  setAnglesUI(90, 90);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ cmd: 'home' }));
+  }
+}
+
+// --- JOYSTICK & SLIDER ---
+const joyZone = document.getElementById('joystickZone');
+const joyKnob = document.getElementById('joystickKnob');
+let dragging = false;
+
+function setAnglesUI(az, rot) {
+  curAz = Math.max(0, Math.min(180, Math.round(az)));
+  curRot = Math.max(0, Math.min(180, Math.round(rot)));
+  document.getElementById('slAz').value = curAz;
+  document.getElementById('numAz').value = curAz;
+  document.getElementById('slRot').value = curRot;
+  document.getElementById('numRot').value = curRot;
+  const xPct = (curAz / 180) * 100;
+  const yPct = ((180 - curRot) / 180) * 100;
+  joyKnob.style.left = xPct + '%';
+  joyKnob.style.top = yPct + '%';
+}
+
+function handleJoyMove(clientX, clientY) {
+  if (appMode !== 'manual') { appMode = 'manual'; updateModeUI(); }
+  const rect = joyZone.getBoundingClientRect();
+  const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+  const az = (x / rect.width) * 180;
+  const rot = 180 - (y / rect.height) * 180;
+  setAnglesUI(az, rot);
+  sendControlThrottled(curAz, curRot);
+}
+
+joyZone.addEventListener('pointerdown', (e) => { dragging = true; joyZone.setPointerCapture(e.pointerId); handleJoyMove(e.clientX, e.clientY); });
+joyZone.addEventListener('pointermove', (e) => { if (dragging) handleJoyMove(e.clientX, e.clientY); });
+joyZone.addEventListener('pointerup', () => { dragging = false; });
+
+function onSliderInput() {
+  if (appMode !== 'manual') { appMode = 'manual'; updateModeUI(); }
+  setAnglesUI(document.getElementById('slAz').value, document.getElementById('slRot').value);
+  sendControlThrottled(curAz, curRot);
+}
+function onNumInput() {
+  if (appMode !== 'manual') { appMode = 'manual'; updateModeUI(); }
+  setAnglesUI(document.getElementById('numAz').value, document.getElementById('numRot').value);
+  sendControlThrottled(curAz, curRot);
+}
+
+// --- CHART.JS ---
+const ctx = document.getElementById('liveChart').getContext('2d');
+const liveChart = new Chart(ctx, {
+  type: 'line',
+  data: {
+    labels: [],
+    datasets: [
+      { label: 'Daya (mW)', data: [], borderColor: '#f59e0b', tension: 0.3, pointRadius: 0 },
+      { label: 'Tegangan (V)', data: [], borderColor: '#3b82f6', tension: 0.3, pointRadius: 0 },
+      { label: 'Arus (mA)', data: [], borderColor: '#10b981', tension: 0.3, pointRadius: 0 }
+    ]
+  },
+  options: {
+    responsive: true, maintainAspectRatio: false, animation: false,
+    scales: { x: { display: false }, y: { grid: { color: '#1f2937' }, ticks: { color: '#9ca3af', font: { size: 10 } } } },
+    plugins: { legend: { labels: { color: '#f3f4f6', font: { size: 11 } } } }
+  }
+});
+
+// --- RECORDING & INDEXEDDB ---
+let recStatus = 'STOPPED'; // RECORDING, PAUSED, STOPPED
+let sessionLogs = JSON.parse(localStorage.getItem('solar_session_backup') || '[]');
+let db = null;
+
+function formatTimestamp(date) {
+  const pad = (n, z = 2) => ('00' + n).slice(-z);
+  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())} ` +
+         `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+function getDateKey(date) {
+  const pad = (n) => ('0' + n).slice(-2);
+  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`;
+}
+
+function initDB() {
+  const req = indexedDB.open('SolarTrackerDB', 1);
+  req.onupgradeneeded = (e) => {
+    const d = e.target.result;
+    if (!d.objectStoreNames.contains('logs')) {
+      const store = d.createObjectStore('logs', { keyPath: 'id', autoIncrement: true });
+      store.createIndex('dateKey', 'dateKey', { unique: false });
+    }
+  };
+  req.onsuccess = (e) => {
+    db = e.target.result;
+    runAutoCleanupIfEnabled();
+    refreshDBSummary();
+  };
+}
+
+function saveRecordToDB(rec) {
+  if (!db) return;
+  const tx = db.transaction('logs', 'readwrite');
+  tx.objectStore('logs').add(rec);
+}
+
+function runAutoCleanupIfEnabled() {
+  const enabled = localStorage.getItem('solar_autoclean') !== 'false';
+  document.getElementById('autoCleanToggle').checked = enabled;
+  if (!enabled || !db) {
+    document.getElementById('retentionInfo').innerText = 'Auto-hapus NONAKTIF: data lama disimpan permanen.';
+    document.getElementById('retentionInfo').style.color = '#f59e0b';
+    return;
+  }
+  const cutoffDate = new Date();
+  cutoffDate.setDate(cutoffDate.getDate() - 7);
+  const cutoffKey = getDateKey(cutoffDate);
+
+  const tx = db.transaction('logs', 'readwrite');
+  const store = tx.objectStore('logs');
+  let deleted = 0;
+  store.openCursor().onsuccess = (e) => {
+    const cursor = e.target.result;
+    if (cursor) {
+      if (cursor.value.dateKey < cutoffKey) {
+        cursor.delete();
+        deleted++;
+      }
+      cursor.continue();
+    } else {
+      document.getElementById('retentionInfo').innerText = `Retensi 7 hari aktif (${deleted} data lama dibersihkan).`;
+      document.getElementById('retentionInfo').style.color = '#10b981';
+      refreshDBSummary();
+    }
+  };
+}
+
+function toggleAutoClean() {
+  const checked = document.getElementById('autoCleanToggle').checked;
+  localStorage.setItem('solar_autoclean', checked);
+  runAutoCleanupIfEnabled();
+}
+
+function refreshDBSummary() {
+  if (!db) return;
+  const tx = db.transaction('logs', 'readonly');
+  const store = tx.objectStore('logs');
+  const groups = {};
+  store.openCursor().onsuccess = (e) => {
+    const cursor = e.target.result;
+    if (cursor) {
+      const k = cursor.value.dateKey;
+      groups[k] = (groups[k] || 0) + 1;
+      cursor.continue();
+    } else {
+      const tbody = document.getElementById('dbTableBody');
+      tbody.innerHTML = '';
+      Object.keys(groups).sort().reverse().forEach(dateKey => {
+        const count = groups[dateKey];
+        const kb = ((count * 95) / 1024).toFixed(1);
+        tbody.innerHTML += `<tr>
+          <td>${dateKey}</td><td>${count}</td><td>~${kb} KB</td>
+          <td>
+            <button class="primary" style="padding:3px 6px;font-size:10px;" onclick="exportDateDB('${dateKey}')">CSV</button>
+            <button class="danger" style="padding:3px 6px;font-size:10px;" onclick="deleteDateDB('${dateKey}')">Hapus</button>
+          </td>
+        </tr>`;
+      });
+    }
+  };
+}
+
+function recordsToCSV(rows) {
+  const header = 'timestamp,mode,voltage_v,current_ma,power_mw,ldr_1,ldr_2,ldr_3,ldr_4,az_deg,rot_deg\n';
+  const body = rows.map(r => `${r.timestamp},${r.mode},${r.voltage_v},${r.current_ma},${r.power_mw},${r.ldr_1},${r.ldr_2},${r.ldr_3},${r.ldr_4},${r.az_deg},${r.rot_deg}`).join('\n');
+  return header + body;
+}
+
+function triggerDownload(csvText, filename) {
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+function exportDateDB(dateKey) {
+  const tx = db.transaction('logs', 'readonly');
+  const idx = tx.objectStore('logs').index('dateKey');
+  idx.getAll(dateKey).onsuccess = (e) => triggerDownload(recordsToCSV(e.target.result), `solar_${dateKey}.csv`);
+}
+
+function exportAllDB() {
+  const tx = db.transaction('logs', 'readonly');
+  tx.objectStore('logs').getAll().onsuccess = (e) => triggerDownload(recordsToCSV(e.target.result), `solar_all_${getDateKey(new Date())}.csv`);
+}
+
+function deleteDateDB(dateKey) {
+  if (!confirm(`Hapus semua data tanggal ${dateKey}?`)) return;
+  const tx = db.transaction('logs', 'readwrite');
+  const idx = tx.objectStore('logs').index('dateKey');
+  idx.openCursor(IDBKeyRange.only(dateKey)).onsuccess = (e) => {
+    const c = e.target.result;
+    if (c) { c.delete(); c.continue(); } else { refreshDBSummary(); }
+  };
+}
+
+function deleteTodayDB() { deleteDateDB(getDateKey(new Date())); }
+
+// --- SESSION CONTROLS ---
+function startRec() { recStatus = 'RECORDING'; document.getElementById('recState').innerText = 'RECORDING'; }
+function pauseRec() { recStatus = (recStatus === 'RECORDING') ? 'PAUSED' : 'RECORDING'; document.getElementById('recState').innerText = recStatus; }
+function stopRec() { recStatus = 'STOPPED'; document.getElementById('recState').innerText = 'STOPPED'; refreshDBSummary(); }
+function clearRec() { sessionLogs = []; localStorage.removeItem('solar_session_backup'); updateSessionUI(); }
+function downloadSessionCSV() { triggerDownload(recordsToCSV(sessionLogs), `solar_session_${Date.now()}.csv`); }
+
+function updateSessionUI() {
+  document.getElementById('recCount').innerText = `${sessionLogs.length} baris`;
+  const tbody = document.getElementById('previewBody');
+  tbody.innerHTML = sessionLogs.slice(-5).reverse().map(r =>
+    `<tr><td>${r.timestamp.split(' ')[1]}</td><td>${r.voltage_v}</td><td>${r.current_ma}</td><td>${r.power_mw}</td><td>${r.az_deg}°/${r.rot_deg}°</td></tr>`
+  ).join('');
+}
+
+// --- TELEMETRY HANDLER ---
+let lastDayKey = getDateKey(new Date());
+
+function handleTelemetry(d) {
+  document.getElementById('valV').innerText = Number(d.voltage).toFixed(2) + ' V';
+  document.getElementById('valI').innerText = Number(d.current).toFixed(1) + ' mA';
+  document.getElementById('valP').innerText = Number(d.power).toFixed(1) + ' mW';
+
+  if (Array.isArray(d.ldr)) {
+    for (let i = 0; i < 4; i++) {
+      document.getElementById('ldr' + i).innerText = d.ldr[i];
+      document.getElementById('bar' + i).style.width = Math.min(100, (d.ldr[i] / 4095) * 100) + '%';
+    }
+  }
+
+  if (d.mode && d.mode !== appMode && !dragging) {
+    appMode = d.mode;
+    updateModeUI();
+  }
+  if (!dragging && appMode === 'auto') {
+    setAnglesUI(d.az, d.rot);
+  }
+
+  // Update Chart (max 30 points)
+  const now = new Date();
+  liveChart.data.labels.push(now.toLocaleTimeString());
+  liveChart.data.datasets[0].data.push(d.power);
+  liveChart.data.datasets[1].data.push(d.voltage);
+  liveChart.data.datasets[2].data.push(d.current);
+  if (liveChart.data.labels.length > 30) {
+    liveChart.data.labels.shift();
+    liveChart.data.datasets.forEach(ds => ds.data.shift());
+  }
+  liveChart.update();
+
+  // Check midnight rollover for auto-cleanup
+  const todayKey = getDateKey(now);
+  if (todayKey !== lastDayKey) {
+    lastDayKey = todayKey;
+    runAutoCleanupIfEnabled();
+  }
+
+  // Save to IndexedDB & Session if Recording
+  if (recStatus === 'RECORDING') {
+    const rec = {
+      dateKey: todayKey,
+      timestamp: formatTimestamp(now),
+      mode: d.mode || appMode,
+      voltage_v: Number(d.voltage).toFixed(2),
+      current_ma: Number(d.current).toFixed(2),
+      power_mw: Number(d.power).toFixed(2),
+      ldr_1: d.ldr ? d.ldr[0] : 0,
+      ldr_2: d.ldr ? d.ldr[1] : 0,
+      ldr_3: d.ldr ? d.ldr[2] : 0,
+      ldr_4: d.ldr ? d.ldr[3] : 0,
+      az_deg: d.az,
+      rot_deg: d.rot
+    };
+    sessionLogs.push(rec);
+    if (sessionLogs.length <= 2000) {
+      localStorage.setItem('solar_session_backup', JSON.stringify(sessionLogs));
+    }
+    saveRecordToDB(rec);
+    updateSessionUI();
+  }
+}
+
+initDB();
+updateSessionUI();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ==================== 5. HANDLER WEBSOCKET & PARSING PERINTAH ====================
+void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_TEXT) {
+    StaticJsonDocument<256> doc;
+    DeserializationError err = deserializeJson(doc, payload, length);
+    if (err) return;
+
+    const char* cmd = doc["cmd"];
+    if (!cmd) return;
+
+    if (strcmp(cmd, "control") == 0) {
+      currentMode = "manual";
+      if (doc.containsKey("az"))  targetAz  = constrain((int)doc["az"], 0, 180);
+      if (doc.containsKey("rot")) targetRot = constrain((int)doc["rot"], 0, 180);
+    } 
+    else if (strcmp(cmd, "mode") == 0) {
+      const char* m = doc["mode"];
+      if (m) currentMode = String(m);
+    } 
+    else if (strcmp(cmd, "home") == 0) {
+      currentMode = "manual";
+      targetAz  = 90;
+      targetRot = 90;
+    }
+  }
+}
+
+// ==================== 6. SETUP ====================
+void setup() {
+  Serial.begin(115200);
+
+  // Setup PWM & Servo
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  servoAz.setPeriodHertz(50);
+  servoRot.setPeriodHertz(50);
+  servoAz.attach(PIN_SERVO_AZ, 500, 2400);
+  servoRot.attach(PIN_SERVO_ROT, 500, 2400);
+  servoAz.write(currentAz);
+  servoRot.write(currentRot);
+
+  // Setup INA219 (SDA = 21, SCL = 22)
+  Wire.begin(21, 22);
+  if (!ina219.begin()) {
+    Serial.println("Gagal inisialisasi INA219! Cek kabel SDA/SCL.");
+  } else {
+    ina219.setCalibration_32V_2A();
+  }
+
+  // Koneksi Wi-Fi
+  WiFi.begin(ssid, password);
+  Serial.print("Menghubungkan ke Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWi-Fi Terhubung!");
+  Serial.print("Buka di Browser HP: http://");
+  Serial.println(WiFi.localIP());
+
+  // Jalankan Web Server (Port 80) & WebSocket Server (Port 81)
+  server.on("/", []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(onWebSocketEvent);
+}
+
+// ==================== 7. LOOP UTAMA ====================
+void loop() {
+  server.handleClient();
+  webSocket.loop();
+
+  // 1. Baca Sensor INA219
+  voltage_v  = ina219.getBusVoltage_V();
+  current_ma = ina219.getCurrent_mA();
+  power_mw   = ina219.getPower_mW();
+
+  // 2. Baca 4 Sensor Cahaya (Urutan: TL=34, TR=33, BL=35, BR=32)
+  ldrVals[0] = analogRead(PIN_LDR_TL);
+  ldrVals[1] = analogRead(PIN_LDR_TR);
+  ldrVals[2] = analogRead(PIN_LDR_BL);
+  ldrVals[3] = analogRead(PIN_LDR_BR);
+
+  // 3. Logika Auto-Tracking (Hanya aktif saat mode == "auto")
+  if (currentMode == "auto") {
+    int avgTop   = (ldrVals[0] + ldrVals[1]) / 2;
+    int avgBot   = (ldrVals[2] + ldrVals[3]) / 2;
+    int avgLeft  = (ldrVals[0] + ldrVals[2]) / 2;
+    int avgRight = (ldrVals[1] + ldrVals[3]) / 2;
+
+    int deadband = 150; // Toleransi agar servo tidak bergetar kasar
+
+    int diffAz = avgLeft - avgRight;
+    if (abs(diffAz) > deadband) {
+      if (diffAz > 0 && targetAz < 180) targetAz++;
+      else if (diffAz < 0 && targetAz > 0) targetAz--;
+    }
+
+    int diffRot = avgTop - avgBot;
+    if (abs(diffRot) > deadband) {
+      if (diffRot > 0 && targetRot < 180) targetRot++;
+      else if (diffRot < 0 && targetRot > 0) targetRot--;
+    }
+  }
+
+  // 4. Eksekusi Pergerakan Servo Halus (Smooth Easing 1 derajat / 20ms)
+  if (millis() - lastServoStep >= servoStepInterval) {
+    lastServoStep = millis();
+
+    if (currentAz < targetAz) { currentAz++; servoAz.write(currentAz); }
+    else if (currentAz > targetAz) { currentAz--; servoAz.write(currentAz); }
+
+    if (currentRot < targetRot) { currentRot++; servoRot.write(currentRot); }
+    else if (currentRot > targetRot) { currentRot--; servoRot.write(currentRot); }
+  }
+
+  // 5. Kirim Paket Telemetri JSON via WebSocket (tiap 300ms)
+  if (millis() - lastTelemetrySend >= telemetryInterval) {
+    lastTelemetrySend = millis();
+
+    StaticJsonDocument<256> doc;
+    doc["voltage"] = round(voltage_v * 100.0) / 100.0;
+    doc["current"] = round(current_ma * 10.0) / 10.0;
+    doc["power"]   = round(power_mw * 100.0) / 100.0;
+    
+    JsonArray ldrArr = doc.createNestedArray("ldr");
+    ldrArr.add(ldrVals[0]);
+    ldrArr.add(ldrVals[1]);
+    ldrArr.add(ldrVals[2]);
+    ldrArr.add(ldrVals[3]);
+
+    doc["az"]   = currentAz;
+    doc["rot"]  = currentRot;
+    doc["mode"] = currentMode;
+
+    String jsonOut;
+    serializeJson(doc, jsonOut);
+    webSocket.broadcastTXT(jsonOut);
+  }
+}

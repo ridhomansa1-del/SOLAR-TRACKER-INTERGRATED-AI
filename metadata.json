@@ -1,0 +1,6 @@
+{
+  "name": "HelioTrack ESP32 Solar Tracker AI",
+  "description": "Server kontrol dan monitoring real-time Dual-Axis Solar Tracker ESP32 dengan 4 sensor LDR, 2 servo, sensor daya INA219, logging IndexedDB, dan asisten AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
